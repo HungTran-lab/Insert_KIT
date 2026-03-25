@@ -1,0 +1,410 @@
+; PlatformIO Project Configuration File
+; INSERT KIT
+; 3/Feb
+; In-out,oled,fet,ws,spare,button,uart, hass,
+; ADC checking
+; ADS checking
+; RS485
+; Update OLED---OK   5/Feb
+
+[env:esp32doit-devkit-v1]
+platform = espressif32
+board = esp32doit-devkit-v1
+framework = arduino
+monitor_speed = 115200
+upload_speed = 115200
+
+lib_deps =
+  xreef/PCF8574 library @ ^2.3.7
+  adafruit/Adafruit SSD1306
+  adafruit/Adafruit GFX Library
+  adafruit/Adafruit NeoPixel
+  adafruit/Adafruit ADS1X15
+
+//---------------
+#include <Arduino.h>
+#include <Wire.h>
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_NeoPixel.h>
+#include <Adafruit_ADS1X15.h>
+
+#include "pins.h"
+
+Adafruit_ADS1115 ads;  // ADS1115
+
+// ================= OLED =================
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+static Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+static bool oled_ok = false;
+static String oledLine0 = String(KIT_NAME) + " KIT";
+static String oledLine1 = "  Ready";
+
+static void oledRedraw() {
+  if (!oled_ok) return;
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 5);
+  display.println(oledLine0);
+  display.setCursor(0, 40);
+  display.println(oledLine1);
+  display.display();
+}
+static void oledSetLine(uint8_t line, const String& text) {
+  if (line == 0) oledLine0 = text;
+  else if (line == 1) oledLine1 = text;
+  oledRedraw();
+}
+
+// ================= WS2812 =================
+static Adafruit_NeoPixel strip(NUM_PIXELS, PIN_WS2812B, NEO_GRB + NEO_KHZ800);
+static void wsSetRGB(uint8_t r, uint8_t g, uint8_t b) {
+  if (NUM_PIXELS == 0) return;
+  strip.setPixelColor(0, strip.Color(r, g, b));
+  strip.show();
+}
+
+// ================= PCF8574 =================
+// OUT: active-low (1=OFF, 0=ON)
+static uint8_t pcfOutState = 0xFF;
+
+static bool pcfWrite(uint8_t addr, uint8_t value) {
+  Wire.beginTransmission(addr);
+  Wire.write(value);
+  return (Wire.endTransmission() == 0);
+}
+
+static uint8_t pcfRead(uint8_t addr) {
+  Wire.requestFrom((int)addr, 1);
+  if (Wire.available()) return (uint8_t)Wire.read();
+  return 0xFF;
+}
+
+// R1..R8 by PCF OUT
+static void outWriteCh(uint8_t ch1, bool on) {
+  if (ch1 < 1 || ch1 > 8) return;
+  uint8_t bit = (1u << (ch1 - 1));
+  if (on)  pcfOutState &= ~bit; // ON -> 0
+  else     pcfOutState |=  bit; // OFF -> 1
+  pcfWrite(I2C_OUT_PCF8574, pcfOutState);
+}
+
+// S0..S7 by PCF IN (active-low input -> pressed=1)
+static uint8_t readInputs8_activeLowMask() {
+  uint8_t v = pcfRead(I2C_IN_PCF8574);
+  return (uint8_t)(~v);
+}
+
+// ================= FET =================
+static bool fet_state = false;
+static void fetSet(bool on) {
+  fet_state = on;
+  pinMode(PIN_FET, OUTPUT);
+  digitalWrite(PIN_FET, on ? FET_ACTIVE_LEVEL : FET_INACTIVE_LEVEL);
+}
+
+// ================= BUZZER (non-blocking) =================
+static bool buz_on = false;
+static uint32_t buz_off_at = 0;
+
+static void buzSet(bool on) {
+  buz_on = on;
+  pinMode(PIN_BUZ, OUTPUT);
+  digitalWrite(PIN_BUZ, on ? BUZ_ACTIVE_LEVEL : BUZ_INACTIVE_LEVEL);
+}
+
+static void buzBeepMs(uint16_t ms) {
+  if (ms == 0) return;
+  buzSet(true);
+  buz_off_at = millis() + (uint32_t)ms;
+}
+
+// ================= ADC helpers =================
+// (giữ y như bản bạn đang dùng)
+static const float ADC_TO_VIN = (5.0f / 3.3f);
+static const float SHUNT_OHM  = 250.0f;
+
+static int readAdc_mV(int pin) {
+  analogSetPinAttenuation(pin, ADC_11db);
+  int mv = analogReadMilliVolts(pin);
+  if (mv < 0) mv = 0;
+  return mv;
+}
+
+static int readVoltToVin_mV(int adcPin) {
+  float vin = (float)readAdc_mV(adcPin) * ADC_TO_VIN;
+  if (vin < 0) vin = 0;
+  return (int)(vin + 0.5f);
+}
+
+// return mA*100
+static int readCurrent_mA_x100(int adcPin) {
+  float v_adc_V  = (float)readAdc_mV(adcPin) / 1000.0f;
+  float v_real_V = v_adc_V * ADC_TO_VIN;
+  float i_mA     = (v_real_V / SHUNT_OHM) * 1000.0f;
+  if (i_mA < 0) i_mA = 0;
+  return (int)(i_mA * 100.0f + 0.5f);
+}
+
+// ================= SIO1..SIO4 (GPIO outputs) =================
+// map: SIO1->PIN_IN4, SIO2->PIN_IN5, SIO3->PIN_IN6, SIO4->PIN_IN7
+static int sioPinByIndex(int n) 
+{
+  switch (n) 
+  {
+    case 1: return PIN_IN4;
+    case 2: return PIN_IN5;
+    case 3: return PIN_IN6;
+    case 4: return PIN_IN7;
+    default: return -1;
+  }
+}
+static void setSIO(int n, bool on) 
+{
+  int pin = sioPinByIndex(n);
+  if (pin < 0) return;
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, on ? HIGH : LOW);
+}
+
+// ================= Command parser =================
+static String readLine;
+
+static bool parseRGB3(const String& s, uint8_t& r, uint8_t& g, uint8_t& b) {
+  int c1 = s.indexOf(',');
+  int c2 = s.indexOf(',', c1 + 1);
+  if (c1 < 0 || c2 < 0) return false;
+  int ri = s.substring(0, c1).toInt();
+  int gi = s.substring(c1 + 1, c2).toInt();
+  int bi = s.substring(c2 + 1).toInt();
+  ri = constrain(ri, 0, 255);
+  gi = constrain(gi, 0, 255);
+  bi = constrain(bi, 0, 255);
+  r = (uint8_t)ri; g = (uint8_t)gi; b = (uint8_t)bi;
+  return true;
+}
+
+static void handleLegacy(const String& line) {
+  String u = line;
+  u.trim();
+  if (!u.length()) return;
+
+  String up = u;
+  up.toUpperCase();
+
+  // ---- PING
+  if (up == "PING") { Serial.print("PONG\r\n"); return; }
+
+  // ---- INFO (old app expects KIT=...;FW=...;)
+  if (up == "INFO") {
+    Serial.print("KIT="); Serial.print(KIT_NAME);
+    Serial.print(";FW="); Serial.print(FW_VER_STR);
+    Serial.print(";\r\n");
+    return;
+  }
+
+  // ---- READ => STATUS;ADC=...;S=...;BTN=...;
+  if (up == "READ") {
+    int v1 = readVoltToVin_mV(ADC_CH_A1);
+    int v2 = readVoltToVin_mV(ADC_CH_A2);
+    int v3 = readVoltToVin_mV(ADC_CH_A3);
+
+
+    uint8_t in8 = readInputs8_activeLowMask();
+
+    int btn1 = (digitalRead(PIN_BUTTON1) == LOW) ? 1 : 0;
+    int btn2 = (digitalRead(PIN_BUTTON2) == LOW) ? 1 : 0;
+    int btn3 = (digitalRead(PIN_BUTTON3) == LOW) ? 1 : 0;
+
+    Serial.print("STATUS;ADC=");
+    Serial.print(v1); Serial.print(',');
+    Serial.print(v2); Serial.print(',');
+    Serial.print(v3);
+
+    Serial.print(";S=");
+    for (int i = 0; i < 8; i++) {
+      Serial.print((in8 >> i) & 1);
+      if (i != 7) Serial.print(',');
+    }
+
+    Serial.print(";BTN=");
+    Serial.print(btn1); Serial.print(',');
+    Serial.print(btn2); Serial.print(',');
+    Serial.print(btn3);
+
+    Serial.print(";\r\n");
+    return;
+  }
+
+  // ---- BUZ (default 80ms)
+  if (up == "BUZ") { buzBeepMs(80); return; }
+
+  // ---- RGB r,g,b (supports: "RGB 1,2,3" or "RGB1,2,3")
+  if (up.startsWith("RGB")) 
+  {
+  String tail = u;
+
+  String tmp = tail;     // tạo bản copy để upper
+  tmp.toUpperCase();     // <-- void
+  int p = tmp.indexOf("RGB");
+
+  if (p >= 0) tail = tail.substring(p + 3);
+  tail.trim();
+
+  uint8_t r, g, b;
+  if (!parseRGB3(tail, r, g, b)) return;
+  wsSetRGB(r, g, b);
+  return;
+  }
+
+  // ---- OLED
+  if (up.startsWith("OL1")) 
+  {
+    int sp = u.indexOf(' ');
+    oledSetLine(0, sp >= 0 ? u.substring(sp + 1) : "");
+    return;
+  }
+  if (up.startsWith("OL2")) 
+  {
+    int sp = u.indexOf(' ');
+    oledSetLine(1, sp >= 0 ? u.substring(sp + 1) : "");
+    return;
+  }
+
+  // ---- FET ON/OFF
+  if (up.startsWith("FET")) 
+  {
+    if (up.indexOf("ON") > 0) fetSet(true);
+    else if (up.indexOf("OFF") > 0) fetSet(false);
+    return;
+  }
+
+  // ---- SIO1 ON/OFF ... SIO4
+  if (up.startsWith("SIO")) 
+  {
+    int i = 3, n = 0;
+    while (i < (int)up.length() && isDigit(up[i])) { n = n * 10 + (up[i] - '0'); i++; }
+    if (n < 1 || n > 4) return;
+
+    bool on  = (up.indexOf("ON")  > 0);
+    bool off = (up.indexOf("OFF") > 0);
+    if (!on && !off) return;
+
+    setSIO(n, on);
+    Serial.print("OK SIO"); Serial.print(n);
+    //Serial.print(" v="); Serial.print(on ? 1 : 0);
+    Serial.print("\r\n");
+    return;
+  }
+
+  // ---- R1 ON/OFF ... R8 (PCF OUT)
+  if (up.startsWith("R")) 
+  {
+    int i = 1, ch = 0;
+    while (i < (int)up.length() && isDigit(up[i])) { ch = ch * 10 + (up[i] - '0'); i++; }
+    if (ch < 1 || ch > 8) return;
+
+    bool on = (up.indexOf("ON") > 0);
+    if (up.indexOf("OFF") > 0) on = false;
+    outWriteCh((uint8_t)ch, on);
+    return;
+  }
+
+if (up == "ADS") {
+  // raw ADC (int16) từng kênh
+  int16_t a0 = ads.readADC_SingleEnded(0);
+  int16_t a1 = ads.readADC_SingleEnded(1);
+  int16_t a2 = ads.readADC_SingleEnded(2);
+
+ //  float mV0 = ads.computeVolts(a0) * 1000.0f;
+// float mV1 = ads.computeVolts(r1) * 1000.0f;
+// float mV2 = ads.computeVolts(r2) * 1000.0f;
+
+  Serial.print("ADS;A0=");
+  Serial.print(a0);
+  Serial.print(";A1=");
+  Serial.print(a1);
+  Serial.print(";A2=");
+  Serial.print(a2);
+  Serial.print(";\r\n");
+  return;
+}
+
+
+}
+
+// ================= Arduino =================
+void setup() 
+{
+  Serial.begin(115200);
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+
+  // PCF OUT default OFF
+  pcfOutState = 0xFF;
+  pcfWrite(I2C_OUT_PCF8574, pcfOutState);
+
+  // FET / BUZ default OFF
+  fetSet(false);
+  buzSet(false);
+
+  // OLED init
+  if (display.begin(SSD1306_SWITCHCAPVCC, I2C_ADDR_SSD1306)) {
+    oled_ok = true;
+    oledRedraw();
+  }
+
+  // WS2812
+  strip.begin();
+  strip.show();
+  wsSetRGB(0, 0, 0);
+
+  // Buttons (pressed=LOW => 1)
+  pinMode(PIN_BUTTON1, INPUT_PULLUP);
+  pinMode(PIN_BUTTON2, INPUT_PULLUP);
+  pinMode(PIN_BUTTON3, INPUT_PULLUP);
+
+  // SIO outputs default OFF
+  for (int i = 1; i <= 4; i++) setSIO(i, false);
+
+  //ads
+  if (!ads.begin(I2C_ADS)) 
+  {   // I2C_ADS = 0x48
+   Serial.println("ADS;ERR=NOT_FOUND;\r\n");
+  }
+   else {
+    // Tuỳ nhu cầu: chọn gain
+    // ads.setGain(GAIN_TWOTHIRDS); // ±6.144V
+    // ads.setGain(GAIN_ONE);       // ±4.096V
+    // ads.setGain(GAIN_TWO);       // ±2.048V
+    ads.setGain(GAIN_ONE);         // khuyến nghị mặc định ±4.096V
+   } 
+
+  // greet
+  Serial.print("KIT="); Serial.print(KIT_NAME);
+  Serial.print(";FW="); Serial.print(FW_VER_STR);
+  Serial.print(";\r\n");
+}
+
+void loop() {
+  // line reader
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      handleLegacy(readLine);
+      readLine = "";
+    } else {
+      readLine += c;
+      if (readLine.length() > 180) readLine = "";
+    }
+  }
+
+  // buzzer auto-off
+  if (buz_on && buz_off_at != 0 && (int32_t)(millis() - buz_off_at) >= 0) {
+    buzSet(false);
+    buz_off_at = 0;
+  }
+}
